@@ -232,6 +232,154 @@ def test_gpu_buffer_prototype() -> None:
         ndbuffer.as_scalar()
 
 
+@pytest.mark.parametrize(
+    "parts",
+    [
+        pytest.param((b"",), id="empty"),
+        pytest.param((b"\x00\xff",), id="single"),
+        pytest.param((b"\x80\x00", b"\xff"), id="two"),
+        pytest.param((b"", b"\xff\x00", b"", b"\x80", b""), id="interleaved-empty"),
+    ],
+)
+@pytest.mark.parametrize("buffer_cls", [cpu.Buffer, TestBuffer])
+def test_cpu_buffer_combine(parts: tuple[bytes, ...], buffer_cls: type[cpu.Buffer]) -> None:
+    buffers = [buffer_cls.from_bytes(bytearray(part)) for part in parts]
+    result = buffers[0].combine(buf for buf in buffers[1:])
+
+    expected = b"".join(parts)
+    assert type(result) is buffer_cls
+    assert len(result) == len(expected)
+    assert result.to_bytes() == expected
+    assert result.as_numpy_array().dtype == np.dtype("uint8")
+    assert [buf.to_bytes() for buf in buffers] == list(parts)
+
+    # A CPU concatenation of multiple inputs must not mutate its inputs.
+    if len(parts) > 1 and expected:
+        result[:1] = np.uint8(42)
+        assert [buf.to_bytes() for buf in buffers] == list(parts)
+        changed_result = result.to_bytes()
+        for buf in buffers:
+            if len(buf):
+                buf[:1] = np.uint8(99)
+        assert result.to_bytes() == changed_result
+
+
+def test_cpu_buffer_add() -> None:
+    left = cpu.Buffer.from_bytes(b"\x00\x80")
+    right = cpu.Buffer.from_bytes(b"\xff\x01")
+    assert (left + right).to_bytes() == b"\x00\x80\xff\x01"
+    assert (right + left).to_bytes() == b"\xff\x01\x00\x80"
+    assert left.to_bytes() == b"\x00\x80"
+    assert right.to_bytes() == b"\xff\x01"
+
+
+def test_cpu_buffer_slice_assignment() -> None:
+    buf = cpu.Buffer.from_bytes(bytearray(b"\x00\x01\x02\x03\x04"))
+    assert buf[1:4].to_bytes() == b"\x01\x02\x03"
+    assert buf[2:2].to_bytes() == b""
+    buf[1:3] = np.array([200, 201], dtype="uint8")
+    assert buf.to_bytes() == b"\x00\xc8\xc9\x03\x04"
+
+
+@pytest.mark.parametrize("key", [slice(None, None, 2), slice(None, None, -1)])
+def test_cpu_buffer_noncontiguous_slice_rejected(key: slice) -> None:
+    original = b"\x00\x01\x02\x03"
+    buf = cpu.Buffer.from_bytes(bytearray(original))
+    with pytest.raises(ValueError, match="slice must be contiguous"):
+        _ = buf[key]
+    with pytest.raises(ValueError, match="slice must be contiguous"):
+        buf[key] = np.uint8(42)
+    assert buf.to_bytes() == original
+
+
+@pytest.mark.parametrize("layout", ["C", "F", "strided"])
+def test_cpu_ndbuffer_copy_is_independent(layout: str) -> None:
+    data = np.arange(24, dtype=">i2").reshape(4, 6)
+    if layout == "F":
+        data = np.asfortranarray(data)
+    elif layout == "strided":
+        data = data[::2, 1::2]
+    original = data.copy()
+    buf = cpu.NDBuffer.from_numpy_array(data)
+    cloned = buf.copy()
+
+    assert cloned.shape == buf.shape
+    assert cloned.dtype == buf.dtype == np.dtype(">i2")
+    np.testing.assert_array_equal(cloned.as_numpy_array(), original)
+    assert not np.shares_memory(cloned.as_numpy_array(), data)
+
+    cloned[0, 0] = -100
+    np.testing.assert_array_equal(buf.as_numpy_array(), original)
+    expected = original.copy()
+    expected[0, 0] = -100
+    buf[-1, -1] = -200
+    np.testing.assert_array_equal(cloned.as_numpy_array(), expected)
+
+
+@pytest.mark.parametrize("newshape", [(3, 2, 4), (6, 4), (-1,), -1])
+def test_cpu_ndbuffer_reshape_preserves_values(newshape: tuple[int, ...] | Literal[-1]) -> None:
+    data = np.arange(24, dtype=">i2").reshape(2, 3, 4)
+    original = data.copy()
+    result = cpu.NDBuffer.from_numpy_array(data).reshape(newshape)
+    expected = original.reshape(newshape)
+    assert result.shape == expected.shape
+    assert result.dtype == original.dtype
+    np.testing.assert_array_equal(result.as_numpy_array(), expected)
+    np.testing.assert_array_equal(data, original)
+
+
+@pytest.mark.parametrize("axes", [(), (0,), (2,), (0, 2)])
+def test_cpu_ndbuffer_squeeze_preserves_values(axes: tuple[int, ...]) -> None:
+    data = np.arange(6, dtype="int32").reshape(1, 2, 1, 3)
+    original = data.copy()
+    result = cpu.NDBuffer.from_numpy_array(data).squeeze(axis=axes)
+    expected = np.squeeze(original, axis=axes)
+    assert result.shape == expected.shape
+    assert result.dtype == expected.dtype
+    np.testing.assert_array_equal(result.as_numpy_array(), expected)
+    np.testing.assert_array_equal(data, original)
+
+
+@pytest.mark.parametrize("axes", [None, (2, 0, 1), (1, 2, 0)])
+def test_cpu_ndbuffer_transpose_preserves_values(axes: tuple[int, ...] | None) -> None:
+    data = np.arange(24, dtype=">i2").reshape(2, 3, 4)
+    original = data.copy()
+    result = cpu.NDBuffer.from_numpy_array(data).transpose(axes)
+    expected = original.transpose(axes)
+    assert result.shape == expected.shape
+    assert result.dtype == expected.dtype
+    np.testing.assert_array_equal(result.as_numpy_array(), expected)
+    np.testing.assert_array_equal(data, original)
+
+
+def test_cpu_ndbuffer_invalid_transforms_preserve_input() -> None:
+    data = np.arange(6, dtype="int32").reshape(2, 3)
+    original = data.copy()
+    buf = cpu.NDBuffer.from_numpy_array(data)
+    with pytest.raises(ValueError, match="cannot reshape"):
+        buf.reshape((5,))
+    with pytest.raises(ValueError, match="cannot reshape"):
+        buf.squeeze(axis=(0,))
+    with pytest.raises(ValueError, match="repeated axis"):
+        buf.transpose((0, 0))
+    np.testing.assert_array_equal(buf.as_numpy_array(), original)
+
+
+def test_cpu_ndbuffer_fill_and_setitem_only_change_selected_values() -> None:
+    data = np.arange(12, dtype="int32").reshape(3, 4)
+    buf = cpu.NDBuffer.from_numpy_array(data)
+    buf[:, 1:3].fill(-1)
+    np.testing.assert_array_equal(
+        buf.as_numpy_array(), [[0, -1, -1, 3], [4, -1, -1, 7], [8, -1, -1, 11]]
+    )
+    replacement = cpu.NDBuffer.from_numpy_array(np.array([[20, 21], [22, 23]], dtype="int32"))
+    buf[1:, 1:3] = replacement
+    np.testing.assert_array_equal(
+        buf.as_numpy_array(), [[0, -1, -1, 3], [4, 20, 21, 7], [8, 22, 23, 11]]
+    )
+    np.testing.assert_array_equal(replacement.as_numpy_array(), [[20, 21], [22, 23]])
+
+
 @pytest.mark.parametrize(("shape", "key"), [((), ()), ((3, 4), (1, 2))])
 def test_cpu_ndbuffer_getitem_returns_view(shape: tuple[int, ...], key: tuple[int, ...]) -> None:
     # https://github.com/zarr-developers/zarr-python/issues/4464
