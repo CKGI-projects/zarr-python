@@ -318,6 +318,32 @@ def test_cpu_ndbuffer_copy_is_independent(layout: str) -> None:
     np.testing.assert_array_equal(cloned.as_numpy_array(), expected)
 
 
+@pytest.mark.parametrize("rows", [pytest.param(0, id="empty"), pytest.param(1, id="singleton")])
+def test_cpu_ndbuffer_reversed_slice_copy(rows: int) -> None:
+    data = np.arange(rows * 3, dtype=">i2").reshape(rows, 3)
+    source = cpu.NDBuffer.from_numpy_array(data)
+    view = source[:, ::-1]
+    expected = data[:, ::-1].copy()
+    cloned = view.copy()
+
+    assert view.shape == cloned.shape == (rows, 3)
+    assert view.dtype == cloned.dtype == np.dtype(">i2")
+    assert cloned.as_numpy_array().size == rows * 3
+    np.testing.assert_array_equal(view.as_numpy_array(), expected)
+    np.testing.assert_array_equal(cloned.as_numpy_array(), expected)
+
+    # There is no element to mutate in an empty buffer, so the assertions
+    # above check its shape, dtype and size rather than its memory aliasing.
+    if rows:
+        cloned[0, 0] = -100
+        np.testing.assert_array_equal(view.as_numpy_array(), expected)
+        np.testing.assert_array_equal(source.as_numpy_array(), expected[:, ::-1])
+        expected[0, 0] = -100
+        view[0, -1] = -200
+        np.testing.assert_array_equal(cloned.as_numpy_array(), expected)
+        np.testing.assert_array_equal(source.as_numpy_array(), [[-200, 1, 2]])
+
+
 @pytest.mark.parametrize("newshape", [(3, 2, 4), (6, 4), (-1,), -1])
 def test_cpu_ndbuffer_reshape_preserves_values(newshape: tuple[int, ...] | Literal[-1]) -> None:
     data = np.arange(24, dtype=">i2").reshape(2, 3, 4)
