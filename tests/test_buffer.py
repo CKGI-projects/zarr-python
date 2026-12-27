@@ -292,13 +292,15 @@ def test_cpu_buffer_noncontiguous_slice_rejected(key: slice) -> None:
     assert buf.to_bytes() == original
 
 
-@pytest.mark.parametrize("layout", ["C", "F", "strided"])
+@pytest.mark.parametrize("layout", ["C", "F", "strided", "negative-strided"])
 def test_cpu_ndbuffer_copy_is_independent(layout: str) -> None:
     data = np.arange(24, dtype=">i2").reshape(4, 6)
     if layout == "F":
         data = np.asfortranarray(data)
     elif layout == "strided":
         data = data[::2, 1::2]
+    elif layout == "negative-strided":
+        data = data[::-1, ::-2]
     original = data.copy()
     buf = cpu.NDBuffer.from_numpy_array(data)
     cloned = buf.copy()
